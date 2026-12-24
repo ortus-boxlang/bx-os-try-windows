@@ -1,0 +1,107 @@
+name: Windows runtime
+
+# Phase 1: runtime/package.sh repackages Try Omarchy for Windows' r31 runtime (pinned by SHA-256) into the layout the Try BxOS app
+# bundles, then the Windows job checks the archive and boots a blank disk to the UEFI firmware with TCG. GitHub's hosted Windows
+# runners are not expected to give WHPX, so the WHPX step only reports what it finds. The Linux job runs the same scripts and the
+# smoke test with Ubuntu's QEMU and the packaged firmware.
+on:
+  push:
+    branches: [development, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: bxos-try-windows-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Package and test (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v6
+        with:
+          path: build/downloads
+          key: runtime-downloads-${{ hashFiles('runtime/sources.lock.json') }}
+      - name: Package
+        run: |
+          runtime/package.sh
+          echo "VERSION=$(tr -d '[:space:]' < runtime/VERSION)" >> "$GITHUB_ENV"
+      - name: Unpack the archive as the app will
+        run: python -I -m zipfile -e "dist/bxos-try-runtime-windows-x64-$VERSION.zip" build/qemu
+      - name: What this QEMU can do (every DLL loads, WHPX, TCG, SDL, the app's devices)
+        run: |
+          qemu=build/qemu/qemu-system-x86_64.exe
+          "$qemu" -version
+          build/qemu/qemu-img.exe --version
+          "$qemu" -accel help | tr -d '\r' | tee build/accel.txt
+          grep -qx whpx build/accel.txt || { echo "::error::whpx is not built in"; exit 1; }
+          grep -qx tcg build/accel.txt || { echo "::error::tcg is not built in"; exit 1; }
+          "$qemu" -display help | tr -d '\r' | tee build/display.txt
+          grep -qx sdl build/display.txt || { echo "::error::the SDL display is not built in"; exit 1; }
+          "$qemu" -device help | tr -d '\r' > build/devices.txt
+          for device in virtio-vga virtio-net-pci virtio-serial-pci virtserialport qemu-xhci usb-tablet; do
+            grep -q "name \"$device\"" build/devices.txt || { echo "::error::device $device is missing"; exit 1; }
+          done
+      - name: Boot a blank disk to UEFI with TCG (QMP, status port, serial, screen)
+        run: python -I runtime/tests/smoke_uefi.py --runtime build/qemu --work build/smoke-tcg --timeout 600
+      - name: Is WHPX usable on this runner? (report only)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          "### WHPX (report only, never fails the job)" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          $feature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
+          $present = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).HypervisorPresent
+          "- HypervisorPlatform feature: $($feature.State); hypervisor present: $present" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          python -I runtime/tests/smoke_uefi.py --runtime build/qemu --accel whpx --work build/smoke-whpx --timeout 120
+          "- smoke test with -accel whpx: exit code $LASTEXITCODE (0 means WHPX booted the firmware)" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          exit 0
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bxos-try-runtime-windows-x64-${{ env.VERSION }}
+          path: |
+            dist/bxos-try-runtime-windows-x64-${{ env.VERSION }}.zip
+            dist/bxos-try-runtime-windows-x64-${{ env.VERSION }}.zip.sha-256
+            dist/bxos-try-runtime-windows-x64-${{ env.VERSION }}.json
+          if-no-files-found: error
+      - name: Upload the smoke test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-logs-windows
+          path: |
+            build/smoke-*/*.log
+            build/smoke-*/screen.ppm
+          if-no-files-found: ignore
+          retention-days: 7
+
+  linux:
+    name: Scripts and smoke test (Linux, system QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Shell syntax
+        run: for script in $(git ls-files '*.sh'); do bash -n "$script"; done
+      - name: QEMU
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+      - name: Package (without the source archive)
+        run: runtime/package.sh --no-source
+      - name: Boot a blank disk to UEFI with TCG, Ubuntu's QEMU and the packaged firmware and data folder
+        run: |
+          python3 -I runtime/tests/smoke_uefi.py --qemu "$(command -v qemu-system-x86_64)" --qemu-img "$(command -v qemu-img)" \
+            --share build/runtime/share --code build/runtime/share/edk2-x86_64-code.fd --vars build/runtime/share/edk2-i386-vars.fd \
+            --work build/smoke-linux --display none
