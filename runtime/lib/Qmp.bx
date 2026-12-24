@@ -1,5 +1,5 @@
 /**
- * A QMP client on a loopback TCP port: one JSON message per line, events skipped.
+ * A QMP client on a loopback TCP port or a Unix socket: one JSON message per line, events skipped.
  */
 class {
 
@@ -12,14 +12,14 @@ class {
 	/**
 	 * Connects, retrying until QMP opens or the deadline passes, and reads the greeting.
 	 *
-	 * @port The QMP port on 127.0.0.1.
+	 * @endpoint Where QMP listens: { port : N } for 127.0.0.1, or { path : "/tmp/qmp.sock" } for a Unix socket.
 	 * @deadline The tick count (milliseconds) after which to give up.
 	 * @isAlive A function that returns false once QEMU has exited, to stop waiting early.
 	 * @readTimeout How long one read may wait, in milliseconds.
 	 * @return This object.
 	 * @throws QmpError when QEMU exits first, QMP does not open or the greeting is not QMP's.
 	 */
-	function init( required numeric port, required numeric deadline, required function isAlive, numeric readTimeout = 30000 ) {
+	function init( required struct endpoint, required numeric deadline, required function isAlive, numeric readTimeout = 30000 ) {
 		variables.readTimeout = readTimeout;
 		var lastError = "";
 		while ( getTickCount() < deadline ) {
@@ -27,8 +27,12 @@ class {
 				throw( type = "QmpError", message = "QEMU exited before QMP opened" );
 			}
 			try {
-				var candidate = socketNew( "tcp", { timeout : readTimeout } );
-				candidate.connect( "127.0.0.1", port );
+				var candidate = socketNew( endpoint.keyExists( "path" ) ? "unix" : "tcp", { timeout : readTimeout } );
+				if ( endpoint.keyExists( "path" ) ) {
+					candidate.connect( endpoint.path );
+				} else {
+					candidate.connect( "127.0.0.1", endpoint.port );
+				}
 				variables.connection = candidate;
 				break;
 			} catch ( any error ) {

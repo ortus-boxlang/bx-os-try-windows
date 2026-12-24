@@ -257,7 +257,7 @@ class {
 			var process = started.process;
 			var deadline = getTickCount() + settings.timeout * 1000;
 
-			qmp = new lib.Qmp( started.ports.qmp, getTickCount() + 60000, () => process.isAlive() );
+			qmp = new lib.Qmp( { port : started.ports.qmp }, getTickCount() + 60000, () => process.isAlive() );
 			qmp.run( "qmp_capabilities" );
 			var status = qmp.run( "query-status" );
 			if ( status.status != "running" ) {
