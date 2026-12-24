@@ -142,12 +142,13 @@ def version_of(tag):
 	return tag[1:] if tag.startswith("v") else tag
 
 
-def runtime_json(lock, upstream, version, files):
+def runtime_json(lock, upstream, version, build, files):
 	qemu, virgl = upstream["sources"]["qemu"], upstream["sources"]["virglrenderer"]
 	return {
 		"schema": 1,
 		"name": NAME,
 		"version": version,
+		"build": build,
 		"system": "windows",
 		"arch": "x86_64",
 		"program": "qemu-system-x86_64.exe",
@@ -242,10 +243,23 @@ runtime archive; their sources are at https://mirror.msys2.org/mingw/sources/.
 """
 
 
+def read_build(path, version):
+	"""The build stamp for runtime.json: scripts/release.sh metadata --json FILE in CI, empty for a local build."""
+	if not path:
+		return {}
+	with open(path, encoding="utf-8") as source:
+		metadata = json.load(source)
+	if metadata.get("version") != version:
+		fail(f"{path} is for version {metadata.get('version')}, not {version}")
+	keys = ("build_version", "build_id", "build_date", "revision", "channel")
+	return {key: metadata[key] for key in keys if key in metadata}
+
+
 def assemble(options):
 	with open(options.lock, encoding="utf-8") as source:
 		lock = json.load(source)
 	version = options.version
+	build = read_build(options.build, version)
 	staging = options.staging
 	shutil.rmtree(staging, ignore_errors=True)
 	os.makedirs(staging)
@@ -262,7 +276,7 @@ def assemble(options):
 		if not os.path.isfile(os.path.join(staging, *required.split("/"))):
 			fail(f"{required} is missing from the runtime")
 
-	manifest = runtime_json(lock, upstream, version, file_list(staging))
+	manifest = runtime_json(lock, upstream, version, build, file_list(staging))
 	text = json.dumps(manifest, indent="\t") + "\n"
 	write(staging, "runtime.json", text.encode())
 	base = os.path.join(options.output, f"{NAME}-{version}")
@@ -296,6 +310,7 @@ def main():
 	build.add_argument("--output", required=True)
 	build.add_argument("--repository", required=True)
 	build.add_argument("--source", action="store_true", help="also write the -source.zip")
+	build.add_argument("--build", help="scripts/release.sh metadata --json FILE: stamps runtime.json with the build")
 	options = parser.parse_args()
 	if options.command == "inputs":
 		sys.stdout.reconfigure(newline="\n")

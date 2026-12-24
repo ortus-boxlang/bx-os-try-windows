@@ -64,6 +64,7 @@ Needs bash, curl, `sha256sum` and Python 3.9 or later; on Windows, Git Bash and 
 ```bash
 runtime/package.sh                 # writes dist/, keeps downloads in build/downloads
 runtime/package.sh --no-source     # skips the source archive and its 230 MB download
+runtime/package.sh --version 0.1.0-snapshot --build version.json   # what CI does: the release version and its build stamp
 ```
 
 It writes:
@@ -74,7 +75,7 @@ dist/bxos-try-runtime-windows-x64-VERSION.json                 the runtime.json 
 dist/bxos-try-runtime-windows-x64-VERSION-source.zip  (+ .sha-256)
 ```
 
-Every download must match its SHA-256 in the lock, every file of the r31 zip must match r31's own manifest, and the edk2 files must match the source zip. The archives are reproducible: the same inputs give the same bytes.
+Every download must match its SHA-256 in the lock, every file of the r31 zip must match r31's own manifest, and the edk2 files must match the source zip. The archives are reproducible: the same inputs (and the same `--build` stamp) give the same bytes.
 
 ## Test
 
@@ -110,15 +111,27 @@ The Linux job checks the shell scripts, packages the runtime without the source 
 
 Not proven by CI: booting the BxOS image, WHPX on real hardware (Intel and AMD, Windows 10 and 11, a PC with full Hyper-V), the SDL window on a desktop, non-ASCII user folders. Whether the SDL display opens on the hosted runner is shown in the smoke test's output.
 
-## Releases (planned)
+## Releases
 
-Each release is the archive, its `.sha-256`, its `.json`, the source archive, and a signature, uploaded by a manual workflow to:
+The same flow as BxOS. `runtime/VERSION` holds the base version, and `scripts/release.sh` (tested by `scripts/release-test.sh`) does the rest.
+
+| Push to | Version | Publishes |
+|---|---|---|
+| `development` | `X.Y.Z-snapshot+BUILD` | S3 `beta` and the rolling GitHub release `snapshot`, both replaced by the next snapshot |
+| `main` | `X.Y.Z` | S3 `stable`, tag `vX.Y.Z` and its GitHub release. Then development moves to the next minor |
+
+Pull requests only build and test. A patch release is a manual edit of `runtime/VERSION` on development before merging to main.
+
+Each release is the archive, its `.sha-256`, its `.json` (the `runtime.json` inside, with a `build` stamp: build version, number, date, commit and channel), and the source archive. On S3:
 
 ```text
-https://downloads.ortussolutions.com/ortussolutions/bxos/try/runtime/windows-x64/VERSION/
+https://downloads.ortussolutions.com/ortussolutions/bxos/try/runtime/windows-x64/VERSION/   the files (X.Y.Z-snapshot or X.Y.Z)
+https://downloads.ortussolutions.com/ortussolutions/bxos/try/runtime/windows-x64/latest.json  {beta, stable}: version, build, url, sha256, size, source, manifest
 ```
 
-Still to do before the first release: sign the executables and DLLs with the Ortus code-signing certificate and check Authenticode, sign the archive, and add the MSYS2 source packages of the shipped libraries to the source archive. The app pins one runtime version in its `runtime.lock.json`, so a runtime change reaches people with the next app release.
+The app follows `beta` on its development branch and pins an exact `stable` version for its releases (its `runtime.lock.json`).
+
+Still to do: sign the executables and DLLs with the Ortus code-signing certificate and check Authenticode, and add the MSYS2 source packages of the shipped libraries to the source archive.
 
 ## Phase 2: our own build
 
