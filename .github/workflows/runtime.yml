@@ -63,7 +63,7 @@ jobs:
       run:
         shell: bash
     env:
-      PYTHON: python
+      MATCHBOX: build/matchbox/matchbox.exe
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
@@ -71,9 +71,10 @@ jobs:
         with:
           name: runtime-version
           path: build/version
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
+      - name: MatchBox
+        run: scripts/get-matchbox.sh "$MATCHBOX"
+      - name: Unit tests of the runtime scripts
+        run: '"$MATCHBOX" runtime/Tests.bx'
       - uses: actions/cache@v6
         with:
           path: build/downloads
@@ -81,7 +82,8 @@ jobs:
       - name: Package
         run: runtime/package.sh --version "$VERSION" --build build/version/version.json
       - name: Unpack the archive as the app will
-        run: python -I -m zipfile -e "dist/bxos-try-runtime-windows-x64-$VERSION.zip" build/qemu
+        shell: pwsh
+        run: Expand-Archive -Path "dist/bxos-try-runtime-windows-x64-$env:VERSION.zip" -DestinationPath build/qemu
       - name: What this QEMU can do (every DLL loads, WHPX, TCG, SDL, the app's devices)
         run: |
           qemu=build/qemu/qemu-system-x86_64.exe
@@ -97,8 +99,8 @@ jobs:
             grep -q "name \"$device\"" build/devices.txt || { echo "::error::device $device is missing"; exit 1; }
           done
       - name: Boot a blank disk to UEFI with TCG (QMP, status port, serial, screen)
-        run: python -I runtime/tests/smoke_uefi.py --runtime build/qemu --work build/smoke-tcg --timeout 600
-      - name: Is WHPX usable on this runner? (report only)
+        run: '"$MATCHBOX" runtime/SmokeUefi.bx --runtime build/qemu --work build/smoke-tcg --timeout 600'
+      - name: Is WHPX enabled on this runner? (report only)
         continue-on-error: true
         shell: pwsh
         run: |
@@ -106,9 +108,12 @@ jobs:
           $feature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
           $present = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).HypervisorPresent
           "- HypervisorPlatform feature: $($feature.State); hypervisor present: $present" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          python -I runtime/tests/smoke_uefi.py --runtime build/qemu --accel whpx --work build/smoke-whpx --timeout 120
-          "- smoke test with -accel whpx: exit code $LASTEXITCODE (0 means WHPX booted the firmware)" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          exit 0
+      - name: Does WHPX boot the firmware? (report only)
+        continue-on-error: true
+        run: |
+          code=0
+          "$MATCHBOX" runtime/SmokeUefi.bx --runtime build/qemu --accel whpx --work build/smoke-whpx --timeout 120 || code=$?
+          echo "- smoke test with -accel whpx: exit code $code (0 means WHPX booted the firmware)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: bxos-try-runtime-windows-x64-${{ env.VERSION }}
@@ -146,11 +151,15 @@ jobs:
         run: for script in $(git ls-files '*.sh'); do bash -n "$script"; done
       - name: QEMU
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+      - name: MatchBox
+        run: scripts/get-matchbox.sh build/matchbox/matchbox
+      - name: Unit tests of the runtime scripts
+        run: build/matchbox/matchbox runtime/Tests.bx
       - name: Package (without the source archive)
-        run: runtime/package.sh --no-source
+        run: MATCHBOX=build/matchbox/matchbox runtime/package.sh --no-source
       - name: Boot a blank disk to UEFI with TCG, Ubuntu's QEMU and the packaged firmware and data folder
         run: |
-          python3 -I runtime/tests/smoke_uefi.py --qemu "$(command -v qemu-system-x86_64)" --qemu-img "$(command -v qemu-img)" \
+          build/matchbox/matchbox runtime/SmokeUefi.bx --qemu "$(command -v qemu-system-x86_64)" --qemu-img "$(command -v qemu-img)" \
             --share build/runtime/share --code build/runtime/share/edk2-x86_64-code.fd --vars build/runtime/share/edk2-i386-vars.fd \
             --work build/smoke-linux --display none
 

@@ -1,0 +1,350 @@
+/**
+ * Smoke test for the Windows runtime: start QEMU with the Try BxOS app's argument line and boot a blank disk to the UEFI firmware.
+ *
+ *	matchbox runtime/SmokeUefi.bx --runtime DIRECTORY [options]
+ *	matchbox runtime/SmokeUefi.bx --qemu PATH --code PATH --vars PATH [--share DIRECTORY] [--qemu-img PATH] [options]
+ *
+ * --runtime is an unpacked runtime archive (qemu-system-x86_64[.exe], qemu-img[.exe], share/). The explicit form runs the same test
+ * with another QEMU, for example a Linux one with the edk2 files package.sh downloaded. Needs sh (Git Bash on Windows) to start QEMU
+ * in the background.
+ *
+ * The arguments are the ones the app sends on Windows (bx-os-try: util/Qemu.bx, models/LaunchPlan.bx): q35, -L share, pflash UEFI
+ * code and a copy of the variables template, a virtio disk, virtio-vga, -display sdl,window-close=off, qemu-xhci with usb-tablet,
+ * user networking on virtio-net-pci with romfile=, the status port (virtserialport io.bxos.try.status on a loopback TCP chardev),
+ * QMP on loopback TCP, the host credential in SMBIOS, the serial log in a file. Two differences:
+ *   - the accelerator: --accel tcg (the default) sends -accel tcg,thread=multi -cpu max, as the app does without a hypervisor;
+ *     --accel whpx sends the app's -accel whpx -cpu host
+ *   - the display: --display auto (the default) tries the app's sdl,window-close=off first and, only when SDL cannot open (no
+ *     desktop, or QEMU built without SDL), starts again with -display none. The result says which one ran.
+ * Then it checks:
+ *   1. QMP greets, qmp_capabilities works, query-status says running, query-version answers.
+ *   2. The status port accepts a TCP connection (QEMU listens with server=on,wait=off).
+ *   3. The firmware writes to the serial log (boot manager or shell text).
+ *   4. A QMP screendump is written and is not one flat color (the firmware drew on virtio-vga).
+ *   5. quit through QMP ends QEMU with exit code 0.
+ */
+class {
+
+	/** Text the firmware writes to the serial log. */
+	variables.MARKERS = [ "BdsDxe", "Shell>", "UEFI Interactive Shell", "Boot0", "Press ESC" ];
+
+	/** The display the app uses. */
+	variables.APP_DISPLAY = "sdl,window-close=off";
+
+	/** What QEMU prints when the SDL display cannot start. */
+	variables.SDL_FAILURES = [ "Could not initialize SDL", "SDL support is disabled", "Parameter 'type' does not accept value 'sdl'",
+		"display 'sdl' is not available", "SDL2 not available" ];
+
+	/** The file helpers. */
+	variables.files = new lib.Files();
+
+	/** The byte helpers. */
+	variables.bytes = new lib.Bytes();
+
+	/**
+	 * Runs the test and exits with 0 when it passes, 1 when it fails or 2 for a usage error.
+	 *
+	 * @args The command line words after the script name.
+	 */
+	function main( array args = [] ) {
+		try {
+			var options = settings( new lib.Options( args, [ "runtime", "qemu", "qemu-img", "share", "code", "vars", "accel", "display", "cpus", "memory", "work", "timeout" ] ) );
+			cliExit( run( options ) );
+		} catch ( OptionsError error ) {
+			systemOutput( "SmokeUefi.bx: " & error.message, true, true );
+			cliExit( 2 );
+		}
+	}
+
+	/**
+	 * The test's settings from the command line, with --runtime expanded and every path absolute.
+	 *
+	 * @options The parsed command line.
+	 * @return A struct with qemu, qemuImg, share, code, vars, accel, display, cpus, memory, work and timeout.
+	 * @throws OptionsError when the QEMU, code or vars paths are missing or a choice is unknown.
+	 */
+	struct function settings( required options ) {
+		var out = {
+			qemu : options.get( "qemu" ),
+			qemuImg : options.get( "qemu-img" ),
+			share : options.get( "share" ),
+			code : options.get( "code" ),
+			vars : options.get( "vars" ),
+			accel : options.get( "accel", "tcg" ),
+			display : options.get( "display", "auto" ),
+			cpus : val( options.get( "cpus", 2 ) ),
+			memory : val( options.get( "memory", 2048 ) ),
+			work : files.absolute( options.get( "work", "smoke-work" ) ),
+			timeout : val( options.get( "timeout", 300 ) )
+		};
+		if ( options.has( "runtime" ) ) {
+			var runtime = files.absolute( options.get( "runtime" ) );
+			var suffix = fileExists( runtime & "/qemu-system-x86_64.exe" ) ? ".exe" : "";
+			out.qemu = out.qemu.len() ? out.qemu : runtime & "/qemu-system-x86_64" & suffix;
+			out.qemuImg = out.qemuImg.len() ? out.qemuImg : runtime & "/qemu-img" & suffix;
+			out.share = out.share.len() ? out.share : runtime & "/share";
+			out.code = out.code.len() ? out.code : runtime & "/share/edk2-x86_64-code.fd";
+			out.vars = out.vars.len() ? out.vars : runtime & "/share/edk2-i386-vars.fd";
+		}
+		if ( !out.qemu.len() || !out.code.len() || !out.vars.len() ) {
+			throw( type = "OptionsError", message = "give --runtime, or --qemu, --code and --vars" );
+		}
+		if ( ![ "tcg", "whpx" ].findNoCase( out.accel ) ) {
+			throw( type = "OptionsError", message = "--accel is tcg or whpx" );
+		}
+		if ( ![ "auto", "sdl", "none" ].findNoCase( out.display ) ) {
+			throw( type = "OptionsError", message = "--display is auto, sdl or none" );
+		}
+		for ( var key in [ "qemu", "qemuImg", "share", "code", "vars" ] ) {
+			if ( out[ key ].len() ) {
+				out[ key ] = files.absolute( out[ key ] );
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * A value inside a QEMU option list: QEMU reads a doubled comma as a comma (Qemu.optionValue in the app).
+	 *
+	 * @value The value.
+	 * @return The escaped value.
+	 */
+	string function optionValue( required string value ) {
+		return value.replace( ",", ",,", "all" );
+	}
+
+	/**
+	 * A free loopback TCP port.
+	 *
+	 * @return The port the system chose.
+	 */
+	numeric function freePort() {
+		var listener = socketNew( "tcp" );
+		listener.bind( "127.0.0.1", 0 );
+		var port = listener.address().port;
+		listener.close();
+		return port;
+	}
+
+	/**
+	 * The QEMU command line the app would send, for this test.
+	 *
+	 * @settings The test's settings.
+	 * @display The -display value.
+	 * @disk The disk image and its format, as a struct with path and format.
+	 * @ports The QMP and status ports, as a struct with qmp and status.
+	 * @return The program and its arguments.
+	 */
+	array function commandLine( required struct settings, required string display, required struct disk, required struct ports ) {
+		var work = settings.work;
+		var command = [ settings.qemu, "-name", "Try BxOS", "-machine", "q35" ];
+		if ( settings.share.len() ) {
+			command.append( [ "-L", settings.share ], true );
+		}
+		command.append( settings.accel == "whpx" ? [ "-accel", "whpx", "-cpu", "host" ] : [ "-accel", "tcg,thread=multi", "-cpu", "max" ], true );
+		command.append( [ "-smp", settings.cpus, "-m", settings.memory ], true );
+		command.append( [ "-drive", "if=pflash,format=raw,readonly=on,file=" & optionValue( settings.code ),
+			"-drive", "if=pflash,format=raw,file=" & optionValue( work & "/vars.fd" ) ], true );
+		command.append( [ "-drive", "file=#optionValue( disk.path )#,format=#disk.format#,if=virtio,discard=unmap" ], true );
+		command.append( [ "-device", "virtio-vga", "-display", display ], true );
+		command.append( [ "-device", "qemu-xhci", "-device", "usb-tablet" ], true );
+		command.append( [ "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,romfile=" ], true );
+		command.append( [ "-device", "virtio-serial-pci",
+			"-chardev", "socket,id=trystatus,host=127.0.0.1,port=#ports.status#,server=on,wait=off",
+			"-device", "virtserialport,chardev=trystatus,name=io.bxos.try.status" ], true );
+		command.append( [ "-qmp", "tcp:127.0.0.1:#ports.qmp#,server=on,wait=off" ], true );
+		command.append( [ "-smbios", "type=11,value=io.systemd.credential:bxostry.host=smoke" ], true );
+		command.append( [ "-serial", "file:" & work & "/serial.log" ], true );
+		command.append( [ "-pidfile", work & "/qemu.pid" ], true );
+		return command;
+	}
+
+	/**
+	 * Starts QEMU in the background with a fresh copy of the variables file and new ports.
+	 *
+	 * @settings The test's settings.
+	 * @display The -display value.
+	 * @disk The disk image and its format.
+	 * @return A struct with process (a lib.Detached) and ports.
+	 */
+	struct function start( required struct settings, required string display, required struct disk ) {
+		fileCopy( settings.vars, settings.work & "/vars.fd" );
+		if ( fileExists( settings.work & "/serial.log" ) ) {
+			fileDelete( settings.work & "/serial.log" );
+		}
+		var ports = { qmp : freePort(), status : freePort() };
+		var command = commandLine( settings, display, disk, ports );
+		systemOutput( "QEMU: " & command.toList( " " ), true );
+		return { process : new lib.Detached( settings.work, command, "qemu-stderr.log", "qemu.pid" ), ports : ports };
+	}
+
+	/**
+	 * Whether QEMU stopped within a few seconds because the SDL display could not start.
+	 *
+	 * @process The started QEMU.
+	 * @return True when it exited and its output names an SDL failure.
+	 */
+	boolean function sdlFailed( required process ) {
+		process.waitFor( 10000 );
+		if ( process.isAlive() ) {
+			return false;
+		}
+		var output = process.tail( 20000 );
+		return SDL_FAILURES.some( ( failure ) => output.find( failure ) > 0 );
+	}
+
+	/**
+	 * Makes the blank boot disk: a 1 GB qcow2 with qemu-img, else a small raw file.
+	 *
+	 * @settings The test's settings.
+	 * @return A struct with path and format.
+	 * @throws SmokeError when qemu-img fails.
+	 */
+	struct function makeDisk( required struct settings ) {
+		if ( settings.qemuImg.len() ) {
+			var path = settings.work & "/disk.qcow2";
+			var result = systemExecute( name = settings.qemuImg, arguments = [ "create", "-f", "qcow2", path, "1G" ], timeout = 60 );
+			if ( result.exitCode != 0 ) {
+				throw( type = "SmokeError", message = "qemu-img failed: #result.error# #result.output#" );
+			}
+			return { path : path, format : "qcow2" };
+		}
+		var path = settings.work & "/disk.raw";
+		fileWrite( path, binaryDecode( repeatString( "00", 1048576 ), "hex" ) );
+		return { path : path, format : "raw" };
+	}
+
+	/**
+	 * Appends lines to the GitHub step summary, when there is one.
+	 *
+	 * @lines The markdown lines.
+	 */
+	void function summary( required array lines ) {
+		var path = getSystemSetting( "GITHUB_STEP_SUMMARY", "" );
+		if ( path.len() ) {
+			fileAppend( path, lines.toList( chr( 10 ) ) & chr( 10 ) );
+		}
+	}
+
+	/**
+	 * Boots the firmware and runs the checks.
+	 *
+	 * @settings The test's settings.
+	 * @return 0 when every check passed, else 1.
+	 */
+	numeric function run( required struct settings ) {
+		if ( directoryExists( settings.work ) ) {
+			directoryDelete( settings.work, true );
+		}
+		directoryCreate( settings.work, true );
+		var failures = [];
+		var results = [];
+		var displayNote = "";
+		var started = {};
+		var qmp = javaCast( "null", "" );
+		try {
+			var disk = makeDisk( settings );
+			var display = settings.display == "none" ? "none" : APP_DISPLAY;
+			displayNote = display;
+			started = start( settings, display, disk );
+			if ( settings.display == "auto" && sdlFailed( started.process ) ) {
+				var lastLines = started.process.tail( 400 ).trim().listToArray( chr( 10 ) );
+				displayNote = "none (SDL could not open: #lastLines.len() ? lastLines.last() : "no output"#)";
+				systemOutput( "display: SDL could not open, starting again with -display none", true );
+				fileCopy( settings.work & "/qemu-stderr.log", settings.work & "/qemu-stderr-sdl.log" );
+				started = start( settings, "none", disk );
+			}
+			var process = started.process;
+			var deadline = getTickCount() + settings.timeout * 1000;
+
+			qmp = new lib.Qmp( { port : started.ports.qmp }, getTickCount() + 60000, () => process.isAlive() );
+			qmp.run( "qmp_capabilities" );
+			var status = qmp.run( "query-status" );
+			if ( status.status != "running" ) {
+				failures.append( "query-status is #status.status#, not running" );
+			}
+			var version = qmp.run( "query-version" );
+			results.append( "QMP: running, QEMU #version.qemu.major#.#version.qemu.minor#.#version.qemu.micro# #( version.package ?: "" ).trim()#" );
+
+			try {
+				var probe = socketNew( "tcp", { timeout : 5000 } );
+				probe.connect( "127.0.0.1", started.ports.status );
+				probe.close();
+				results.append( "status port: accepts connections" );
+			} catch ( any error ) {
+				failures.append( "the status port refused: #error.message#" );
+			}
+
+			var seen = "";
+			while ( getTickCount() < deadline && !seen.len() ) {
+				if ( !process.isAlive() ) {
+					failures.append( "QEMU exited early with #process.exitCode()#" );
+					break;
+				}
+				var serial = bytes.hexOf( settings.work & "/serial.log" );
+				for ( var marker in MARKERS ) {
+					if ( bytes.containsHex( serial, marker ) ) {
+						seen = marker;
+						break;
+					}
+				}
+				sleep( 1000 );
+			}
+			if ( !seen.len() ) {
+				failures.append( "no firmware text on the serial log before the deadline" );
+			} else {
+				results.append( "serial: firmware wrote '#seen#'" );
+			}
+
+			var screen = settings.work & "/screen.ppm";
+			qmp.run( "screendump", { filename : screen } );
+			sleep( 1000 );
+			if ( !fileExists( screen ) || bytes.ppmIsFlat( screen ) ) {
+				failures.append( "the screendump is missing or one flat color" );
+			} else {
+				results.append( "screendump: the firmware drew on virtio-vga" );
+			}
+
+			qmp.run( "quit" );
+			var code = process.waitFor( 60000 );
+			if ( code != 0 ) {
+				failures.append( "QEMU exit code #code# after quit" );
+			} else {
+				results.append( "quit: exit code 0" );
+			}
+		} catch ( any error ) {
+			failures.append( error.message );
+		} finally {
+			if ( !isNull( qmp ) ) {
+				qmp.close();
+			}
+			if ( started.keyExists( "process" ) ) {
+				started.process.kill();
+			}
+		}
+
+		for ( var name in [ "serial.log", "qemu-stderr.log" ] ) {
+			var text = bytes.tail( settings.work & "/" & name );
+			if ( text.len() ) {
+				systemOutput( "--- #name# (last 2000 bytes)" & chr( 10 ) & text, true );
+			}
+		}
+		var lines = [ "accelerator: #settings.accel#", "display: #displayNote#" ];
+		lines.append( results, true );
+		systemOutput( lines.toList( chr( 10 ) ), true );
+		if ( failures.len() ) {
+			systemOutput( "FAILED:" & chr( 10 ) & "  " & failures.toList( chr( 10 ) & "  " ), true );
+			var report = [ "### UEFI smoke test: failed", "" ];
+			report.append( lines.map( ( line ) => "- " & line ), true );
+			report.append( failures.map( ( line ) => "- " & line ), true );
+			summary( report );
+			return 1;
+		}
+		systemOutput( "PASSED", true );
+		var report = [ "### UEFI smoke test: passed", "" ];
+		report.append( lines.map( ( line ) => "- " & line ), true );
+		summary( report );
+		return 0;
+	}
+
+}

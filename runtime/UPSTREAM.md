@@ -19,7 +19,7 @@ Notes on r31, checked on 2026-12-24:
 - `runtime/licenses/try-omarchy-windows.txt`: their `LICENSE`, verbatim, from commit `e4b973bd`. `package.sh` puts it in the archive as `LICENSES/try-omarchy-windows/LICENSE`, because their patches and recipe are in the archive's `provenance/` and their zip does not carry the notice.
 - Their runtime zip and source zip, unchanged inside our archives (see `THIRD_PARTY_NOTICES.md`).
 
-No Try Omarchy code is copied into this repository in phase 1: `package.sh`, `package.py` and `tests/smoke_uefi.py` are ours (Apache-2.0). Phase 2 imports their `runtime-build/` into `runtime/`; each imported file then keeps their MIT notice in its header, and this file records the commit it came from.
+No Try Omarchy code is copied into this repository in phase 1: `package.sh`, `Packager.bx`, `SmokeUefi.bx` and the rest of `runtime/` are ours (Apache-2.0). Phase 2 imports their `runtime-build/` into `runtime/`; each imported file then keeps their MIT notice in its header, and this file records the commit it came from.
 
 Their MIT notice:
 
