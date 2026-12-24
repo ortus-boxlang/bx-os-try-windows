@@ -4,44 +4,86 @@ name: Windows runtime
 # bundles, then the Windows job checks the archive and boots a blank disk to the UEFI firmware with TCG. GitHub's hosted Windows
 # runners are not expected to give WHPX, so the WHPX step only reports what it finds. The Linux job runs the same scripts and the
 # smoke test with Ubuntu's QEMU and the packaged firmware.
+# Releases, the same flow as BxOS: development publishes X.Y.Z-snapshot+BUILD (S3 beta, the rolling GitHub release "snapshot"); a merge
+# to main releases X.Y.Z (S3 stable, tag vX.Y.Z, a GitHub release), then development moves to the next minor (scripts/release.sh).
 on:
   push:
     branches: [development, main]
   pull_request:
   workflow_dispatch:
 
+# a newer push cancels the older run of the same branch or pull request; a release (a push to main) is never cancelled
 concurrency:
   group: bxos-try-windows-runtime-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    name: Version (a release from main, a snapshot from anything else)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.m.outputs.version }}
+      base_version: ${{ steps.m.outputs.base_version }}
+      build_version: ${{ steps.m.outputs.build_version }}
+      channel: ${{ steps.m.outputs.channel }}
+      tag: ${{ steps.m.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the release helper
+        run: bash scripts/release-test.sh
+      - name: Version metadata
+        id: m
+        run: |
+          args=(); [[ "$GITHUB_REF" == refs/heads/main ]] || args+=(--snapshot)
+          mkdir -p version-out
+          bash scripts/release.sh metadata "${args[@]}" --build-id "$GITHUB_RUN_NUMBER" --revision "$GITHUB_SHA" --json version-out/version.json >> "$GITHUB_OUTPUT"
+          cat version-out/version.json
+      - name: Refuse to replace a stable release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.m.outputs.tag }}
+        run: |
+          count="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq "[.[] | select(.ref == \"refs/tags/$RELEASE_TAG\")] | length")"
+          if [[ "$count" != 0 ]]; then echo "::error::Tag $RELEASE_TAG already exists. Merge the next development version before releasing."; exit 1; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runtime-version
+          path: version-out/version.json
+
   windows:
     name: Package and test (Windows x64)
+    needs: version
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
       run:
         shell: bash
     env:
-      PYTHON: python
+      MATCHBOX: build/matchbox/matchbox.exe
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/download-artifact@v8
         with:
-          python-version: "3.13"
+          name: runtime-version
+          path: build/version
+      - name: MatchBox
+        run: scripts/get-matchbox.sh "$MATCHBOX"
+      - name: Unit tests of the runtime scripts
+        run: '"$MATCHBOX" runtime/Tests.bx'
       - uses: actions/cache@v6
         with:
           path: build/downloads
           key: runtime-downloads-${{ hashFiles('runtime/sources.lock.json') }}
       - name: Package
-        run: |
-          runtime/package.sh
-          echo "VERSION=$(tr -d '[:space:]' < runtime/VERSION)" >> "$GITHUB_ENV"
+        run: runtime/package.sh --version "$VERSION" --build build/version/version.json
       - name: Unpack the archive as the app will
-        run: python -I -m zipfile -e "dist/bxos-try-runtime-windows-x64-$VERSION.zip" build/qemu
+        shell: pwsh
+        run: Expand-Archive -Path "dist/bxos-try-runtime-windows-x64-$env:VERSION.zip" -DestinationPath build/qemu
       - name: What this QEMU can do (every DLL loads, WHPX, TCG, SDL, the app's devices)
         run: |
           qemu=build/qemu/qemu-system-x86_64.exe
@@ -57,8 +99,8 @@ jobs:
             grep -q "name \"$device\"" build/devices.txt || { echo "::error::device $device is missing"; exit 1; }
           done
       - name: Boot a blank disk to UEFI with TCG (QMP, status port, serial, screen)
-        run: python -I runtime/tests/smoke_uefi.py --runtime build/qemu --work build/smoke-tcg --timeout 600
-      - name: Is WHPX usable on this runner? (report only)
+        run: '"$MATCHBOX" runtime/SmokeUefi.bx --runtime build/qemu --work build/smoke-tcg --timeout 600'
+      - name: Is WHPX enabled on this runner? (report only)
         continue-on-error: true
         shell: pwsh
         run: |
@@ -66,9 +108,12 @@ jobs:
           $feature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
           $present = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).HypervisorPresent
           "- HypervisorPlatform feature: $($feature.State); hypervisor present: $present" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          python -I runtime/tests/smoke_uefi.py --runtime build/qemu --accel whpx --work build/smoke-whpx --timeout 120
-          "- smoke test with -accel whpx: exit code $LASTEXITCODE (0 means WHPX booted the firmware)" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          exit 0
+      - name: Does WHPX boot the firmware? (report only)
+        continue-on-error: true
+        run: |
+          code=0
+          "$MATCHBOX" runtime/SmokeUefi.bx --runtime build/qemu --accel whpx --work build/smoke-whpx --timeout 120 || code=$?
+          echo "- smoke test with -accel whpx: exit code $code (0 means WHPX booted the firmware)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: bxos-try-runtime-windows-x64-${{ env.VERSION }}
@@ -77,6 +122,14 @@ jobs:
             dist/bxos-try-runtime-windows-x64-${{ env.VERSION }}.zip.sha-256
             dist/bxos-try-runtime-windows-x64-${{ env.VERSION }}.json
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bxos-try-runtime-windows-x64-${{ env.VERSION }}-source
+          path: |
+            dist/bxos-try-runtime-windows-x64-${{ env.VERSION }}-source.zip
+            dist/bxos-try-runtime-windows-x64-${{ env.VERSION }}-source.zip.sha-256
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload the smoke test logs
         if: always()
         uses: actions/upload-artifact@v7
@@ -98,10 +151,139 @@ jobs:
         run: for script in $(git ls-files '*.sh'); do bash -n "$script"; done
       - name: QEMU
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+      - name: MatchBox
+        run: scripts/get-matchbox.sh build/matchbox/matchbox
+      - name: Unit tests of the runtime scripts
+        run: build/matchbox/matchbox runtime/Tests.bx
       - name: Package (without the source archive)
-        run: runtime/package.sh --no-source
+        run: MATCHBOX=build/matchbox/matchbox runtime/package.sh --no-source
       - name: Boot a blank disk to UEFI with TCG, Ubuntu's QEMU and the packaged firmware and data folder
         run: |
-          python3 -I runtime/tests/smoke_uefi.py --qemu "$(command -v qemu-system-x86_64)" --qemu-img "$(command -v qemu-img)" \
+          build/matchbox/matchbox runtime/SmokeUefi.bx --qemu "$(command -v qemu-system-x86_64)" --qemu-img "$(command -v qemu-img)" \
             --share build/runtime/share --code build/runtime/share/edk2-x86_64-code.fd --vars build/runtime/share/edk2-i386-vars.fd \
             --work build/smoke-linux --display none
+
+  publish:
+    name: Publish (S3 ${{ needs.version.outputs.channel }}, GitHub release ${{ needs.version.outputs.tag }})
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/development' || github.ref == 'refs/heads/main')
+    needs: [version, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+      BASE_VERSION: ${{ needs.version.outputs.base_version }}
+      BUILD_VERSION: ${{ needs.version.outputs.build_version }}
+      CHANNEL: ${{ needs.version.outputs.channel }}
+      SNAPSHOT: ${{ github.ref != 'refs/heads/main' }}
+      PLATFORM: windows-x64
+      BASE_URL: https://downloads.ortussolutions.com/ortussolutions/bxos/try/runtime
+      HAS_S3: ${{ secrets.AWS_ACCESS_KEY != '' && secrets.AWS_ACCESS_SECRET != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: bxos-try-runtime-windows-x64-${{ needs.version.outputs.version }}
+          path: assets
+      - uses: actions/download-artifact@v8
+        with:
+          name: bxos-try-runtime-windows-x64-${{ needs.version.outputs.version }}-source
+          path: assets
+      - name: Lay out S3 (a snapshot replaces the last snapshot; a release folder is never touched again) and latest.json
+        run: |
+          set -euo pipefail
+          name="bxos-try-runtime-$PLATFORM-$VERSION"
+          (cd assets && sha256sum -c "$name.zip.sha-256" "$name-source.zip.sha-256")
+          mkdir -p "publish/$PLATFORM/$VERSION"
+          cp assets/* "publish/$PLATFORM/$VERSION/"
+          size="$(stat -c %s "assets/$name.zip")"
+          sha="$(cut -d' ' -f1 "assets/$name.zip.sha-256")"
+          old="$(curl -fsSL "$BASE_URL/$PLATFORM/latest.json" || echo '{}')"
+          # the snapshot moves beta, a release moves stable; the app reads this to follow a channel
+          jq -n --argjson old "$old" --slurpfile runtime "assets/$name.json" --arg c "$CHANNEL" --arg url "$BASE_URL/$PLATFORM/$VERSION/$name.zip" \
+            --arg sha "$sha" --argjson size "$size" \
+            '$old + {($c): {version: $runtime[0].version, build: $runtime[0].build, url: $url, sha256: $sha, size: $size,
+              source: ($url | sub("\\.zip$"; "-source.zip")), manifest: ($url | sub("\\.zip$"; ".json"))}}' > "publish/$PLATFORM/latest.json"
+          cat "publish/$PLATFORM/latest.json"
+      - name: Upload to S3 (public-read, under ortussolutions/bxos/try/runtime)
+        if: env.HAS_S3 == 'true'
+        uses: jakejarvis/s3-sync-action@master
+        with:
+          args: --acl public-read --cache-control ${{ needs.version.outputs.channel == 'stable' && 'public,max-age=31536000,immutable' || 'no-cache' }} --exclude '*/latest.json'
+        env:
+          AWS_S3_BUCKET: "downloads.ortussolutions.com"
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_ACCESS_SECRET }}
+          SOURCE_DIR: "publish"
+          DEST_DIR: "ortussolutions/bxos/try/runtime"
+      - name: Upload latest.json (never cached)
+        if: env.HAS_S3 == 'true'
+        uses: jakejarvis/s3-sync-action@master
+        with:
+          args: --acl public-read --cache-control no-cache --exclude '*' --include '*/latest.json'
+        env:
+          AWS_S3_BUCKET: "downloads.ortussolutions.com"
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_ACCESS_SECRET }}
+          SOURCE_DIR: "publish"
+          DEST_DIR: "ortussolutions/bxos/try/runtime"
+      - name: No S3 secrets
+        if: env.HAS_S3 != 'true'
+        run: echo "::warning::AWS_ACCESS_KEY or AWS_ACCESS_SECRET is missing, so nothing went to S3"
+      - name: Refuse a superseded snapshot
+        if: env.SNAPSHOT == 'true'
+        run: |
+          head="$(git ls-remote origin refs/heads/development | cut -f1)"
+          # a newer push builds its own snapshot: leave the GitHub snapshot to it
+          if [[ "$head" != "$GITHUB_SHA" ]]; then echo "::notice::A newer development commit supersedes this snapshot"; echo "SUPERSEDED=true" >> "$GITHUB_ENV"; fi
+      - name: Release notes, and move the snapshot tag to this commit
+        if: env.SUPERSEDED != 'true'
+        run: |
+          set -euo pipefail
+          kind="Release"; [[ "$SNAPSHOT" == true ]] && kind="Snapshot"
+          printf '%s\n' "$kind $BUILD_VERSION" "Revision: $GITHUB_SHA" '' \
+            "bxos-try-runtime-$PLATFORM-$VERSION.zip is the QEMU runtime the Try BxOS app bundles; its .json lists every file, version and patch." \
+            "The -source.zip is the corresponding source (GPL-2.0). S3 channel: $CHANNEL ($BASE_URL/$PLATFORM/latest.json)." > release_notes.md
+          if [[ "$SNAPSHOT" == true ]]; then
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/snapshot" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/snapshot" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            else
+              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/snapshot -f sha="$GITHUB_SHA" >/dev/null
+            fi
+            # the rolling snapshot keeps only this build's files
+            for asset in $(gh release view snapshot --json assets --jq '.assets[].name' 2>/dev/null || true); do gh release delete-asset snapshot "$asset" --yes; done
+          fi
+      - name: Publish the GitHub release
+        if: env.SUPERSEDED != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.version.outputs.build_version }}
+          body_path: release_notes.md
+          files: assets/*
+          fail_on_unmatched_files: true
+          generate_release_notes: false
+          draft: false
+          prerelease: ${{ github.ref != 'refs/heads/main' }}
+          make_latest: ${{ github.ref == 'refs/heads/main' }}
+      - name: Move development to the next minor
+        if: env.SNAPSHOT != 'true'
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch origin development
+          git checkout -B prepare-next-release origin/development
+          next="$(bash scripts/release.sh bump --released-version "$BASE_VERSION")"
+          git add runtime/VERSION
+          git commit -m "Prepare v$next development snapshots"
+          git push origin HEAD:development
+      - name: Build the next-version snapshot
+        if: env.SNAPSHOT != 'true'
+        # a push made with the run's token starts no workflow, so start the development build by hand
+        run: gh workflow run runtime.yml --ref development

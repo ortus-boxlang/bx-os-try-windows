@@ -1,0 +1,77 @@
+/**
+ * Tests the parts of Packager that need no download: names, the layout, the build stamp, runtime.json, unpacking and the archive.
+ */
+class {
+
+	/**
+	 * Runs the checks.
+	 *
+	 * @checks The run's lib.Checks.
+	 */
+	void function run( required checks ) {
+		var packager = new Packager();
+		var files = new lib.Files();
+
+		checks.check( packager.safeName( "bin/qemu-img.exe" ) == "bin/qemu-img.exe", "a plain name is safe" );
+		for ( var unsafe in [ "/etc/passwd", "a/../b", "a\b", "C:x", "a//b", "./a" ] ) {
+			checks.throws( () => packager.safeName( unsafe ), "PackageError", "unsafe name #unsafe#" );
+		}
+		checks.check( packager.target( "bin/qemu-img.exe" ) == "qemu-img.exe", "bin/ becomes the root" );
+		checks.check( packager.target( "bin/qemu-system-x86_64w.exe" ) == "", "the console-less QEMU is left out" );
+		checks.check( packager.target( "README.txt" ) == "provenance/try-omarchy-README.txt", "the upstream README moves to provenance/" );
+		checks.check( packager.target( "LICENSES/qemu/COPYING" ) == "LICENSES/qemu/COPYING", "LICENSES/ stays" );
+		checks.throws( () => packager.target( "other/file" ), "PackageError", "an unknown upstream entry fails" );
+		checks.check( packager.versionOf( "v10.0.0" ) == "10.0.0" && packager.versionOf( "1.2" ) == "1.2", "versionOf drops a leading v" );
+
+		var lock = jsonDeserialize( fileRead( "runtime/sources.lock.json" ) );
+		var downloads = packager.downloads( lock );
+		checks.check( downloads.first().file == lock.runtime.file && downloads.last().file == lock.source.file && downloads.len() == lock.firmware.files.len() + 2, "downloads: runtime first, source last" );
+
+		var folder = createTempDirectory();
+		fileWrite( folder & "/build.json", jsonSerialize( { version : "1.2.0-snapshot", build_id : "7", channel : "snapshot", other : "x" } ) );
+		var build = packager.readBuild( folder & "/build.json", "1.2.0-snapshot" );
+		checks.check( build.build_id == "7" && build.channel == "snapshot" && !build.keyExists( "other" ), "readBuild keeps the build keys" );
+		checks.check( packager.readBuild( "", "1.2.0" ).isEmpty(), "readBuild without a file is empty" );
+		checks.throws( () => packager.readBuild( folder & "/build.json", "1.3.0" ), "PackageError", "readBuild refuses another version" );
+
+		var upstream = {
+			name : "winq-emu",
+			sources : {
+				qemu : { baseTag : "v10.0.0", repository : "q", commit : "c", baseCommit : "b", license : "GPL-2.0", patches : [ { file : "patches/one.patch" } ] },
+				virglrenderer : { baseTag : "1.1.0", repository : "v", commit : "c", baseCommit : "b", license : "MIT", patches : [] }
+			},
+			msys2Packages : [ "a" ]
+		};
+		var manifest = packager.runtimeJson( lock, upstream, "1.2.0", {}, [] );
+		checks.check( manifest.keyArray().toList() == "schema,name,version,build,system,arch,program,firmware,upstream,qemu,virglrenderer,msys2Packages,source,files", "runtime.json keys in order" );
+		checks.check( manifest.qemu.version == "10.0.0" && manifest.qemu.patches.toList() == "one.patch", "runtime.json describes QEMU" );
+		checks.check( manifest.source.file == "bxos-try-runtime-windows-x64-1.2.0-source.zip", "runtime.json names the source archive" );
+
+		// a small upstream zip with its own manifest
+		var upstreamFolder = folder & "/upstream";
+		files.write( upstreamFolder, "bin/qemu-img.exe", "img" );
+		files.write( upstreamFolder, "README.txt", "readme" );
+		var listed = [ "bin/qemu-img.exe", "README.txt" ].map( ( path ) => { return { path : path, size : getFileInfo( files.join( upstreamFolder, path ) ).size, sha256 : files.sha256( files.join( upstreamFolder, path ) ) }; } );
+		files.write( upstreamFolder, "provenance/runtime-manifest.json", jsonSerialize( { files : listed } ) );
+		compress( format = "zip", source = upstreamFolder, destination = folder & "/upstream.zip", includeBaseFolder = false );
+		var staging = folder & "/staging";
+		packager.unpackRuntime( folder & "/upstream.zip", staging, packager.freshFolder( folder & "/work1" ) );
+		checks.check( files.list( staging ).toList() == "provenance/runtime-manifest.json,provenance/try-omarchy-README.txt,qemu-img.exe", "unpack writes the flat layout" );
+
+		files.write( upstreamFolder, "bin/extra.dll", "x" );
+		compress( format = "zip", source = upstreamFolder, destination = folder & "/unlisted.zip", includeBaseFolder = false );
+		checks.throws( () => packager.unpackRuntime( folder & "/unlisted.zip", folder & "/s2", packager.freshFolder( folder & "/work2" ) ), "PackageError", "an unlisted file fails" );
+		fileDelete( upstreamFolder & "/bin/extra.dll" );
+		fileWrite( upstreamFolder & "/bin/qemu-img.exe", "changed" );
+		compress( format = "zip", source = upstreamFolder, destination = folder & "/changed.zip", includeBaseFolder = false );
+		checks.throws( () => packager.unpackRuntime( folder & "/changed.zip", folder & "/s3", packager.freshFolder( folder & "/work3" ) ), "PackageError", "a changed file fails" );
+
+		packager.writeZip( staging, folder & "/one.zip" );
+		sleep( 1100 );
+		packager.writeZip( staging, folder & "/two.zip" );
+		checks.check( files.sha256( folder & "/one.zip" ) == files.sha256( folder & "/two.zip" ), "the archive is reproducible" );
+		checks.check( fileRead( folder & "/one.zip.sha-256" ) == files.sha256( folder & "/one.zip" ) & "  one.zip" & chr( 10 ), "the .sha-256 file" );
+		checks.check( packager.archiveTime() == "1980-01-01T00:00:00Z" || getSystemSetting( "SOURCE_DATE_EPOCH", "" ).len(), "the archive time defaults to 1980" );
+	}
+
+}

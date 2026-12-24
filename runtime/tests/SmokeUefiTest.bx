@@ -1,0 +1,32 @@
+/**
+ * Tests the parts of SmokeUefi that need no QEMU: settings and the command line.
+ */
+class {
+
+	/**
+	 * Runs the checks.
+	 *
+	 * @checks The run's lib.Checks.
+	 */
+	void function run( required checks ) {
+		var smoke = new SmokeUefi();
+		checks.check( smoke.optionValue( "C:/a,b" ) == "C:/a,,b", "commas are doubled" );
+
+		var runtime = createTempDirectory();
+		fileWrite( runtime & "/qemu-system-x86_64.exe", "" );
+		var settings = smoke.settings( new lib.Options( [ "--runtime", runtime, "--accel", "whpx" ], [ "runtime", "accel" ] ) );
+		checks.check( settings.qemu.endsWith( "/qemu-system-x86_64.exe" ) && settings.qemuImg.endsWith( "/qemu-img.exe" ), "--runtime finds the .exe programs" );
+		checks.check( settings.share.endsWith( "/share" ) && settings.code.endsWith( "/share/edk2-x86_64-code.fd" ), "--runtime finds share/ and the firmware" );
+		checks.throws( () => smoke.settings( new lib.Options( [], [] ) ), "OptionsError", "no QEMU fails" );
+		checks.throws( () => smoke.settings( new lib.Options( [ "--runtime", runtime, "--accel", "kvm" ], [ "runtime", "accel" ] ) ), "OptionsError", "an unknown accelerator fails" );
+
+		var command = smoke.commandLine( settings, "sdl,window-close=off", { path : "/w/disk.qcow2", format : "qcow2" }, { qmp : 4444, status : 5555 } ).toList( " " );
+		for ( var part in [ "-machine q35", "-L " & settings.share, "-accel whpx -cpu host", "-display sdl,window-close=off", "virtio-net-pci,netdev=n0,romfile=",
+			"port=5555,server=on,wait=off", "name=io.bxos.try.status", "-qmp tcp:127.0.0.1:4444,server=on,wait=off", "-pidfile ", "file=/w/disk.qcow2,format=qcow2,if=virtio,discard=unmap" ] ) {
+			checks.check( command.find( part ) > 0, "the command line has #part#" );
+		}
+		settings.accel = "tcg";
+		checks.check( smoke.commandLine( settings, "none", { path : "d", format : "raw" }, { qmp : 1, status : 2 } ).toList( " " ).find( "-accel tcg,thread=multi -cpu max" ) > 0, "tcg uses the app's tcg line" );
+	}
+
+}
