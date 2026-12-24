@@ -49,19 +49,24 @@ runtime/
 ├── VERSION              our runtime version (0.1.0)
 ├── sources.lock.json    every input: URL, size, SHA-256 (the r31 zip, its source zip, the edk2 files)
 ├── package.sh           downloads and checks the inputs, writes dist/ (the same on Windows Git Bash, Linux, macOS)
-├── package.py           its Python half: unpack, check against r31's own manifest, flatten, runtime.json, archives
+├── Packager.bx          its MatchBox half: unpack, check against r31's own manifest, flatten, runtime.json, archives
+├── SmokeUefi.bx         boots a blank disk to the UEFI boot manager with the app's argument line
+├── Tests.bx             the unit tests of the scripts (no download, no QEMU)
+├── lib/                 what the scripts share: Options, Files, Bytes, Qmp, Detached (a program run in the background), Checks
+├── tests/               the unit test cases
 ├── licenses/            license texts we must carry (Try Omarchy's MIT notice)
-├── UPSTREAM.md          what comes from Try Omarchy, at which release and commit
-└── tests/
-    └── smoke_uefi.py    boots a blank disk to the UEFI boot manager with the app's argument line
+└── UPSTREAM.md          what comes from Try Omarchy, at which release and commit
+scripts/get-matchbox.sh  downloads the MatchBox snapshot build for this system and checks its SHA-256
 THIRD_PARTY_NOTICES.md   every component in the archive, its version and license, and where its source is
 ```
 
 ## Package
 
-Needs bash, curl, `sha256sum` and Python 3.9 or later; on Windows, Git Bash and Python:
+Needs bash, curl, `sha256sum` and [MatchBox](https://github.com/ortus-boxlang/matchbox) (`MATCHBOX`, else `matchbox` on the PATH); on Windows, Git Bash. `scripts/get-matchbox.sh` downloads the build CI uses (it needs `jq`):
 
 ```bash
+scripts/get-matchbox.sh build/matchbox/matchbox      # build/matchbox/matchbox.exe on Windows
+export MATCHBOX=build/matchbox/matchbox
 runtime/package.sh                 # writes dist/, keeps downloads in build/downloads
 runtime/package.sh --no-source     # skips the source archive and its 230 MB download
 runtime/package.sh --version 0.1.0-snapshot --build version.json   # what CI does: the release version and its build stamp
@@ -79,17 +84,23 @@ Every download must match its SHA-256 in the lock, every file of the r31 zip mus
 
 ## Test
 
-On Windows, with the archive unpacked:
+The unit tests of the scripts:
 
 ```bash
-python -I -m zipfile -e dist/bxos-try-runtime-windows-x64-0.1.0.zip build/qemu
-python -I runtime/tests/smoke_uefi.py --runtime build/qemu
+"$MATCHBOX" runtime/Tests.bx
+```
+
+On Windows (Git Bash), with the archive unpacked; the test starts QEMU in the background through `sh`:
+
+```bash
+powershell -NoProfile -Command "Expand-Archive dist/bxos-try-runtime-windows-x64-0.1.0.zip build/qemu"
+"$MATCHBOX" runtime/SmokeUefi.bx --runtime build/qemu
 ```
 
 On Linux, the same test with the system QEMU and the packaged firmware and data folder (`package.sh` leaves the unpacked runtime in `build/runtime`):
 
 ```bash
-python3 -I runtime/tests/smoke_uefi.py --qemu "$(command -v qemu-system-x86_64)" --qemu-img "$(command -v qemu-img)" \
+"$MATCHBOX" runtime/SmokeUefi.bx --qemu "$(command -v qemu-system-x86_64)" --qemu-img "$(command -v qemu-img)" \
 	--share build/runtime/share --code build/runtime/share/edk2-x86_64-code.fd --vars build/runtime/share/edk2-i386-vars.fd
 ```
 
@@ -98,6 +109,8 @@ The test starts QEMU with the argument line the app sends on Windows, except the
 ## What CI proves, and what it does not
 
 `.github/workflows/runtime.yml` runs on pull requests, on pushes to `development` and `main`, and by hand.
+
+Both jobs download MatchBox with `scripts/get-matchbox.sh` and run the unit tests (`runtime/Tests.bx`) first.
 
 The Windows job (`windows-latest`) packages the runtime, unpacks it, and checks that:
 

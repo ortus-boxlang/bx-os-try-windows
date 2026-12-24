@@ -8,7 +8,8 @@
 #   bxos-try-runtime-windows-x64-VERSION-source.zip (+ .sha-256)   Try Omarchy's source zip plus this repository's scripts
 # --version is X.Y.Z or X.Y.Z-snapshot (default: runtime/VERSION); --build FILE (scripts/release.sh metadata --json) stamps runtime.json.
 # --no-source skips the source archive and its 230 MB download (for quick local runs; a release always has it).
-# The same on Linux, macOS and Windows (Git Bash). Needs bash, curl, sha256sum (or shasum) and Python 3.9 or later.
+# The same on Linux, macOS and Windows (Git Bash). Needs bash, curl, sha256sum (or shasum) and MatchBox
+# (MATCHBOX, else matchbox on PATH; scripts/get-matchbox.sh downloads the pinned build).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -28,12 +29,8 @@ while (($#)); do
 	esac
 done
 
-# Windows has python (python3 there may be the Store's placeholder, which does not run); Linux and macOS have python3
-python=""
-for candidate in "${PYTHON:-}" python3 python; do
-	if [[ -n "$candidate" ]] && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then python="$candidate"; break; fi
-done
-[[ -n "$python" ]] || { echo "package.sh: Python 3.9 or later is needed" >&2; exit 1; }
+matchbox="${MATCHBOX:-matchbox}"
+command -v "$matchbox" >/dev/null || { echo "package.sh: MatchBox is needed (set MATCHBOX, or run scripts/get-matchbox.sh build/matchbox/matchbox)" >&2; exit 1; }
 
 sha256() {
 	if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
@@ -43,7 +40,7 @@ sha256() {
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-snapshot)?$ ]] || { echo "package.sh: the version is not MAJOR.MINOR.PATCH[-snapshot]: $version" >&2; exit 1; }
 
 mkdir -p "$downloads"
-inputs="$("$python" -I runtime/package.py inputs runtime/sources.lock.json)"
+inputs="$("$matchbox" runtime/Packager.bx inputs runtime/sources.lock.json)"
 while IFS=$'\t' read -r file url expected; do
 	expected="${expected%$'\r'}"
 	if [[ "$source" == "no" && "$file" == *-source.zip ]]; then continue; fi
@@ -63,5 +60,5 @@ done <<< "$inputs"
 flags=(--staging build/runtime --output "$output" --repository .)
 if [[ "$source" == "yes" ]]; then flags+=(--source); fi
 if [[ -n "$build" ]]; then flags+=(--build "$build"); fi
-"$python" -I runtime/package.py assemble --lock runtime/sources.lock.json --downloads "$downloads" --version "$version" "${flags[@]}"
+"$matchbox" runtime/Packager.bx assemble --lock runtime/sources.lock.json --downloads "$downloads" --version "$version" "${flags[@]}"
 echo "done: $output/bxos-try-runtime-windows-x64-$version.zip"

@@ -1,0 +1,510 @@
+/**
+ * The MatchBox half of runtime/package.sh: reads the lock, checks and unpacks the inputs, writes runtime.json and the archives.
+ *
+ *	matchbox runtime/Packager.bx inputs LOCK
+ *		prints one line per download: FILE<TAB>URL<TAB>SHA256 (package.sh downloads and checks them)
+ *	matchbox runtime/Packager.bx assemble --lock LOCK --downloads DIRECTORY --version VERSION --staging DIRECTORY
+ *	                                    --output DIRECTORY --repository DIRECTORY [--source] [--build FILE]
+ *
+ * The downloads are untrusted until their SHA-256 matches the lock; the runtime zip's own manifest is then checked file by file.
+ * The archives are reproducible: entries in path order, one time for all of them (SOURCE_DATE_EPOCH, or 1980-01-01) and fixed modes.
+ */
+class {
+
+	/** The archive and runtime name. */
+	variables.NAME = "bxos-try-runtime-windows-x64";
+
+	/** Upstream files left out: the console-less QEMU (the app starts qemu-system-x86_64.exe without a window). */
+	variables.DROPPED = [ "bin/qemu-system-x86_64w.exe" ];
+
+	/** The manifest inside Try Omarchy's runtime zip. */
+	variables.UPSTREAM_MANIFEST = "provenance/runtime-manifest.json";
+
+	/** Files of this repository that go into the source archive, beside Try Omarchy's source zip. */
+	variables.OUR_SOURCES = [ "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "runtime", "scripts", ".github/workflows/runtime.yml" ];
+
+	/** The earliest time a zip can store, in epoch seconds (1980-01-01). */
+	variables.ZIP_EPOCH = 315532800;
+
+	/** The file helpers. */
+	variables.files = new lib.Files();
+
+	/**
+	 * Runs a subcommand and exits with 0, 1 for a failure or 2 for a usage error.
+	 *
+	 * @args The command line words after the script name.
+	 */
+	function main( array args = [] ) {
+		try {
+			var options = new lib.Options( args, [ "lock", "downloads", "version", "staging", "output", "repository", "build" ], [ "source" ] );
+			switch ( options.positional( 1 ) ) {
+				case "inputs":
+					for ( var download in downloads( readJson( options.positional( 2 ) ) ) ) {
+						systemOutput( download.file & chr( 9 ) & download.url & chr( 9 ) & download.sha256, true );
+					}
+					break;
+				case "assemble":
+					assemble( options );
+					break;
+				default:
+					throw( type = "OptionsError", message = "usage: Packager.bx inputs LOCK | assemble --lock LOCK ..." );
+			}
+		} catch ( OptionsError error ) {
+			systemOutput( "Packager.bx: " & error.message, true, true );
+			cliExit( 2 );
+		} catch ( PackageError error ) {
+			systemOutput( "Packager.bx: " & error.message, true, true );
+			cliExit( 1 );
+		}
+	}
+
+	/**
+	 * Fails the run.
+	 *
+	 * @message What went wrong.
+	 * @throws PackageError always.
+	 */
+	function fail( required string message ) {
+		throw( type = "PackageError", message = message );
+	}
+
+	/**
+	 * Reads a JSON file.
+	 *
+	 * @path The file.
+	 * @return The parsed value.
+	 */
+	any function readJson( required string path ) {
+		if ( !fileExists( path ) ) {
+			fail( "missing file: #path#" );
+		}
+		return jsonDeserialize( fileRead( path ) );
+	}
+
+	/**
+	 * Every file to download.
+	 *
+	 * @lock The parsed sources.lock.json.
+	 * @return Structs with file, url and sha256, the runtime zip first and the source zip last.
+	 */
+	array function downloads( required struct lock ) {
+		var out = [ { file : lock.runtime.file, url : lock.runtime.url, sha256 : lock.runtime.sha256 } ];
+		for ( var entry in lock.firmware.files ) {
+			out.append( { file : entry.file, url : entry.url, sha256 : entry.sha256 } );
+		}
+		out.append( { file : lock.source.file, url : lock.source.url, sha256 : lock.source.sha256 } );
+		return out;
+	}
+
+	/**
+	 * A download whose SHA-256 matches the lock.
+	 *
+	 * @folder The downloads folder.
+	 * @file The file name.
+	 * @sha256 The checksum the lock gives.
+	 * @return The file's path.
+	 * @throws PackageError when it is missing or differs.
+	 */
+	string function checked( required string folder, required string file, required string sha256 ) {
+		var path = files.join( folder, file );
+		if ( !fileExists( path ) ) {
+			fail( "missing download: #path#" );
+		}
+		var actual = files.sha256( path );
+		if ( actual != sha256 ) {
+			fail( "#path#: SHA-256 is #actual#, the lock says #sha256#" );
+		}
+		return path;
+	}
+
+	/**
+	 * An archive member name that stays inside the folder it is unpacked to.
+	 *
+	 * @name The name.
+	 * @return The name.
+	 * @throws PackageError for an absolute name, a backslash, a colon or an empty, `.` or `..` part.
+	 */
+	string function safeName( required string name ) {
+		var parts = name.listToArray( "/", true );
+		if ( name.startsWith( "/" ) || name.find( "\" ) || name.find( ":" ) || parts.some( ( part ) => part == "" || part == "." || part == ".." ) ) {
+			fail( "unsafe name in the runtime zip: #name#" );
+		}
+		return name;
+	}
+
+	/**
+	 * Where an entry of Try Omarchy's zip goes in ours. bin/ becomes the root (the app's layout).
+	 *
+	 * @name The entry's name.
+	 * @return The new name, or an empty string to leave it out.
+	 * @throws PackageError for an entry the upstream layout does not have.
+	 */
+	string function target( required string name ) {
+		if ( arrayFind( DROPPED, name ) ) {
+			return "";
+		}
+		if ( name.startsWith( "bin/" ) ) {
+			return name.mid( 5, name.len() - 4 );
+		}
+		if ( name.startsWith( "LICENSES/" ) || name.startsWith( "provenance/" ) ) {
+			return name;
+		}
+		if ( name == "README.txt" ) {
+			return "provenance/try-omarchy-README.txt";
+		}
+		fail( "unexpected entry in the runtime zip (the upstream layout changed?): #name#" );
+	}
+
+	/**
+	 * Checks every file of the runtime zip against its own manifest, then writes the flat layout to the staging folder.
+	 *
+	 * @zipPath The checked runtime zip.
+	 * @staging The staging folder.
+	 * @work An empty folder to unpack into.
+	 * @return The upstream manifest.
+	 * @throws PackageError when a file is missing, unlisted or differs from the manifest.
+	 */
+	struct function unpackRuntime( required string zipPath, required string staging, required string work ) {
+		extract( format = "zip", source = zipPath, destination = work, overwrite = true );
+		var present = files.list( work );
+		if ( !arrayFind( present, UPSTREAM_MANIFEST ) ) {
+			fail( "#UPSTREAM_MANIFEST# is missing from the runtime zip" );
+		}
+		var manifest = readJson( files.join( work, UPSTREAM_MANIFEST ) );
+		var listed = {};
+		for ( var entry in manifest.files ) {
+			listed[ safeName( entry.path ) ] = entry;
+		}
+		var unlisted = present.filter( ( path ) => !listed.keyExists( path ) && path != UPSTREAM_MANIFEST );
+		if ( unlisted.len() ) {
+			fail( "files in the runtime zip that its manifest does not list: " & unlisted.toList( ", " ) );
+		}
+		var paths = listed.keyArray();
+		paths.sort( "text" );
+		for ( var path in paths ) {
+			var entry = listed[ path ];
+			if ( !arrayFind( present, path ) ) {
+				fail( "the runtime manifest lists #path#, which is not in the zip" );
+			}
+			var data = fileReadBinary( files.join( work, path ) );
+			if ( len( data ) != entry.size || files.sha256Of( data ) != entry.sha256 ) {
+				fail( "#path# does not match the runtime manifest" );
+			}
+			var destination = target( path );
+			if ( destination.len() ) {
+				files.write( staging, destination, data );
+			}
+		}
+		files.write( staging, target( UPSTREAM_MANIFEST ), fileReadBinary( files.join( work, UPSTREAM_MANIFEST ) ) );
+		return manifest;
+	}
+
+	/**
+	 * Adds the checked edk2 files to the staging folder, unpacking the bzip2 ones.
+	 *
+	 * @lock The parsed lock.
+	 * @folder The downloads folder.
+	 * @staging The staging folder.
+	 * @work An empty folder to unpack into.
+	 * @throws PackageError when a file differs from the lock or names an unknown unpack method.
+	 */
+	void function addFirmware( required struct lock, required string folder, required string staging, required string work ) {
+		for ( var entry in lock.firmware.files ) {
+			var path = checked( folder, entry.file, entry.sha256 );
+			if ( !entry.keyExists( "unpack" ) ) {
+				files.write( staging, entry.path, fileReadBinary( path ) );
+				continue;
+			}
+			if ( entry.unpack != "bz2" ) {
+				fail( "unknown unpack method: #entry.unpack#" );
+			}
+			extract( format = "bzip2", source = path, destination = work, overwrite = true );
+			var data = fileReadBinary( files.join( work, entry.file.reReplace( "\.bz2$", "" ) ) );
+			if ( len( data ) != entry.unpackedSize || files.sha256Of( data ) != entry.unpackedSha256 ) {
+				fail( "#entry.file# unpacks to a file that does not match the lock" );
+			}
+			files.write( staging, entry.path, data );
+		}
+	}
+
+	/**
+	 * Every file of the staging folder with its size and SHA-256, in path order.
+	 *
+	 * @staging The staging folder.
+	 * @return Structs with path, size and sha256.
+	 */
+	array function fileList( required string staging ) {
+		return files.list( staging ).map( ( path ) => {
+			var full = files.join( staging, path );
+			return [ "path" : path, "size" : getFileInfo( full ).size, "sha256" : files.sha256( full ) ];
+		} );
+	}
+
+	/**
+	 * A version from a git tag.
+	 *
+	 * @tag The tag, such as v10.0.0.
+	 * @return The tag without its leading v.
+	 */
+	string function versionOf( required string tag ) {
+		return tag.startsWith( "v" ) ? tag.mid( 2, tag.len() - 1 ) : tag;
+	}
+
+	/**
+	 * The build stamp for runtime.json: scripts/release.sh metadata --json FILE in CI, empty for a local build.
+	 *
+	 * @path The metadata file, or an empty string.
+	 * @version The version being packaged.
+	 * @return The build keys the file has.
+	 * @throws PackageError when the file is for another version.
+	 */
+	struct function readBuild( string path = "", required string version ) {
+		if ( !path.len() ) {
+			return [:];
+		}
+		var metadata = readJson( path );
+		var stamped = metadata.keyExists( "version" ) ? metadata.version : "";
+		if ( stamped != version ) {
+			fail( "#path# is for version #stamped#, not #version#" );
+		}
+		var out = [:];
+		for ( var key in [ "build_version", "build_id", "build_date", "revision", "channel" ] ) {
+			if ( metadata.keyExists( key ) ) {
+				out[ key ] = metadata[ key ];
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * The part of runtime.json that describes one upstream source tree (QEMU or virglrenderer).
+	 *
+	 * @source The tree from the upstream manifest's sources.
+	 * @return Its version, repository, commits, license and patch names.
+	 */
+	struct function sourceTree( required struct source ) {
+		return [
+			"version" : versionOf( source.baseTag ),
+			"repository" : source.repository,
+			"commit" : source.commit,
+			"baseTag" : source.baseTag,
+			"baseCommit" : source.baseCommit,
+			"license" : source.license,
+			"patches" : source.patches.map( ( patch ) => getFileFromPath( patch.file ) )
+		];
+	}
+
+	/**
+	 * The runtime.json the app reads.
+	 *
+	 * @lock The parsed lock.
+	 * @upstream The upstream manifest.
+	 * @version The version being packaged.
+	 * @build The build stamp.
+	 * @fileList The files of the runtime.
+	 * @return The manifest, keys in a fixed order.
+	 */
+	struct function runtimeJson( required struct lock, required struct upstream, required string version, required struct build, required array fileList ) {
+		return [
+			"schema" : 1,
+			"name" : NAME,
+			"version" : version,
+			"build" : build,
+			"system" : "windows",
+			"arch" : "x86_64",
+			"program" : "qemu-system-x86_64.exe",
+			"firmware" : [
+				"code" : "share/edk2-x86_64-code.fd",
+				"vars" : "share/edk2-i386-vars.fd",
+				"edk2" : lock.firmware.edk2,
+				"repository" : lock.firmware.repository,
+				"commit" : lock.firmware.commit
+			],
+			"upstream" : [
+				"project" : "Try Omarchy for Windows",
+				"repository" : lock.runtime.repository,
+				"release" : lock.runtime.release,
+				"url" : lock.runtime.url,
+				"sha256" : lock.runtime.sha256,
+				"manifestName" : upstream.name
+			],
+			"qemu" : sourceTree( upstream.sources.qemu ),
+			"virglrenderer" : sourceTree( upstream.sources.virglrenderer ),
+			"msys2Packages" : upstream.msys2Packages,
+			"source" : [
+				"file" : "#NAME#-#version#-source.zip",
+				"upstreamUrl" : lock.source.url,
+				"upstreamSha256" : lock.source.sha256
+			],
+			"files" : fileList
+		];
+	}
+
+	/**
+	 * The time every archive entry carries: SOURCE_DATE_EPOCH, or 1980-01-01, never earlier.
+	 *
+	 * @return The time as an RFC 3339 string in UTC.
+	 */
+	string function archiveTime() {
+		var epoch = val( getSystemSetting( "SOURCE_DATE_EPOCH", ZIP_EPOCH ) );
+		var seconds = max( epoch, ZIP_EPOCH );
+		var utc = dateAdd( "s", seconds, createDateTime( 1970, 1, 1, 0, 0, 0, 0, "UTC" ) );
+		return dateTimeFormat( utc, "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC" );
+	}
+
+	/**
+	 * Writes a reproducible zip of a folder's contents and its .sha-256 file.
+	 *
+	 * @folder The folder whose contents become the archive's root.
+	 * @destination The zip to write.
+	 */
+	void function writeZip( required string folder, required string destination ) {
+		var partial = destination & ".partial";
+		compress( format = "zip", source = folder, destination = partial, includeBaseFolder = false, overwrite = true, modified = archiveTime() );
+		if ( fileExists( destination ) ) {
+			fileDelete( destination );
+		}
+		fileMove( partial, destination );
+		fileWrite( destination & ".sha-256", files.sha256( destination ) & "  " & getFileFromPath( destination ) & chr( 10 ) );
+	}
+
+	/**
+	 * Copies the files of this repository that go into the source archive.
+	 *
+	 * @repository The repository's root.
+	 * @destination The folder to copy them into.
+	 */
+	void function copyOurSources( required string repository, required string destination ) {
+		for ( var top in OUR_SOURCES ) {
+			var start = files.join( repository, top );
+			if ( fileExists( start ) ) {
+				files.write( destination, top, fileReadBinary( start ) );
+				continue;
+			}
+			for ( var relative in files.list( start, [ "__pycache__" ] ) ) {
+				files.write( destination, top & "/" & relative, fileReadBinary( files.join( start, relative ) ) );
+			}
+		}
+	}
+
+	/**
+	 * Checks that the edk2 files we add are the ones in the source we publish.
+	 *
+	 * @lock The parsed lock.
+	 * @sourceZip The checked source zip.
+	 * @work An empty folder to unpack into.
+	 * @throws PackageError when a file is missing from the source zip or differs.
+	 */
+	void function checkSourceFirmware( required struct lock, required string sourceZip, required string work ) {
+		var names = lock.firmware.files.map( ( entry ) => "qemu/pc-bios/" & entry.file );
+		extract( format = "zip", source = sourceZip, destination = work, overwrite = true, entryPaths = names );
+		for ( var entry in lock.firmware.files ) {
+			var name = "qemu/pc-bios/" & entry.file;
+			var path = files.join( work, name );
+			if ( !fileExists( path ) ) {
+				fail( "#name# is missing from the source zip" );
+			}
+			if ( files.sha256( path ) != entry.sha256 ) {
+				fail( "#name# in the source zip differs from the firmware we add" );
+			}
+		}
+	}
+
+	/**
+	 * The README.txt of the source archive.
+	 *
+	 * @lock The parsed lock.
+	 * @upstream The upstream manifest.
+	 * @version The version being packaged.
+	 * @return The text.
+	 */
+	string function sourceReadme( required struct lock, required struct upstream, required string version ) {
+		var tab = chr( 9 );
+		var newline = chr( 10 );
+		return [
+			"Corresponding source for #NAME#-#version#.zip",
+			"",
+			"upstream/#lock.source.file#",
+			tab & "Published by Try Omarchy for Windows beside runtime release #lock.runtime.release#, unchanged.",
+			tab & "SHA-256 #lock.source.sha256#.",
+			tab & "It holds the QEMU tree (WINQ-EMU fork, commit #upstream.sources.qemu.commit#) with its submodules",
+			tab & "(roms/edk2 included), the virglrenderer tree, and Try Omarchy's build recipe and patches the runtime was built with.",
+			tab & "The edk2 files in the runtime's share/ are qemu/pc-bios/ of that tree (#lock.firmware.edk2#).",
+			"",
+			"bx-os-try-windows/",
+			tab & "The scripts of https://github.com/ortus-boxlang/bx-os-try-windows that made the runtime archive from those inputs.",
+			"",
+			"The MSYS2 libraries (the DLLs) are unchanged MSYS2 packages. Their list with versions is provenance/msys2-packages.txt in the",
+			"runtime archive; their sources are at https://mirror.msys2.org/mingw/sources/.",
+			""
+		].toList( newline );
+	}
+
+	/**
+	 * Makes a new, empty folder.
+	 *
+	 * @path The folder; anything already there is removed.
+	 * @return The path.
+	 */
+	string function freshFolder( required string path ) {
+		if ( directoryExists( path ) ) {
+			directoryDelete( path, true );
+		}
+		directoryCreate( path, true );
+		return path;
+	}
+
+	/**
+	 * Writes the runtime archive, its runtime.json copy and, with --source, the source archive.
+	 *
+	 * @options The parsed command line.
+	 * @throws PackageError when an input does not check out.
+	 */
+	void function assemble( required options ) {
+		var lock = readJson( options.require( "lock" ) );
+		var version = options.require( "version" );
+		var downloadsFolder = options.require( "downloads" );
+		var repository = options.require( "repository" );
+		var output = options.require( "output" );
+		var build = readBuild( options.get( "build" ), version );
+		var staging = freshFolder( options.require( "staging" ) );
+		var work = freshFolder( staging.reReplace( "[/\\]+$", "" ) & "-work" );
+		if ( !directoryExists( output ) ) {
+			directoryCreate( output, true );
+		}
+
+		var runtimeZip = checked( downloadsFolder, lock.runtime.file, lock.runtime.sha256 );
+		var upstream = unpackRuntime( runtimeZip, staging, freshFolder( work & "/runtime" ) );
+		addFirmware( lock, downloadsFolder, staging, freshFolder( work & "/firmware" ) );
+		files.write( staging, "THIRD_PARTY_NOTICES.md", fileReadBinary( files.join( repository, "THIRD_PARTY_NOTICES.md" ) ) );
+		// Try Omarchy's MIT notice covers their patches and recipe in provenance/; their zip does not carry it
+		files.write( staging, "LICENSES/try-omarchy-windows/LICENSE", fileReadBinary( files.join( repository, "runtime/licenses/try-omarchy-windows.txt" ) ) );
+		for ( var required in [ "qemu-system-x86_64.exe", "qemu-img.exe", "share/edk2-x86_64-code.fd", "share/edk2-i386-vars.fd" ] ) {
+			if ( !fileExists( files.join( staging, required ) ) ) {
+				fail( "#required# is missing from the runtime" );
+			}
+		}
+
+		var manifest = runtimeJson( lock, upstream, version, build, fileList( staging ) );
+		var text = jsonPrettify( jsonSerialize( manifest ) ) & chr( 10 );
+		files.write( staging, "runtime.json", text );
+		var base = files.join( output, "#NAME#-#version#" );
+		fileWrite( base & ".json", text );
+		writeZip( staging, base & ".zip" );
+		systemOutput( "#base#.zip: #manifest.files.len() + 1# files", true );
+
+		if ( options.has( "source" ) ) {
+			var sourceZip = checked( downloadsFolder, lock.source.file, lock.source.sha256 );
+			checkSourceFirmware( lock, sourceZip, freshFolder( work & "/source-check" ) );
+			var sourceStaging = freshFolder( work & "/source" );
+			files.write( sourceStaging, "README.txt", sourceReadme( lock, upstream, version ) );
+			directoryCreate( sourceStaging & "/upstream", true );
+			fileCopy( sourceZip, files.join( sourceStaging, "upstream/" & lock.source.file ) );
+			copyOurSources( repository, sourceStaging & "/bx-os-try-windows" );
+			writeZip( sourceStaging, base & "-source.zip" );
+			systemOutput( "#base#-source.zip", true );
+		}
+		directoryDelete( work, true );
+	}
+
+}
