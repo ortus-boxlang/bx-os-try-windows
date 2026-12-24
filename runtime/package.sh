@@ -12,6 +12,10 @@
 # (MATCHBOX, else matchbox on PATH; scripts/get-matchbox.sh downloads the pinned build).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+matchbox="${MATCHBOX:-matchbox}"
+command -v "$matchbox" >/dev/null || { echo "package.sh: MatchBox is needed (set MATCHBOX, or run scripts/get-matchbox.sh build/matchbox/matchbox)" >&2; exit 1; }
+# a relative MATCHBOX is relative to where the script was started, not to the repository
+[[ "$matchbox" != */* ]] || matchbox="$(cd "$(dirname "$matchbox")" && pwd -P)/$(basename "$matchbox")"
 cd "$root"
 output="dist"
 downloads="build/downloads"
@@ -29,8 +33,6 @@ while (($#)); do
 	esac
 done
 
-matchbox="${MATCHBOX:-matchbox}"
-command -v "$matchbox" >/dev/null || { echo "package.sh: MatchBox is needed (set MATCHBOX, or run scripts/get-matchbox.sh build/matchbox/matchbox)" >&2; exit 1; }
 
 sha256() {
 	if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
