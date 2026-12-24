@@ -305,7 +305,7 @@ class {
 				results.append( "screendump: the firmware drew on virtio-vga" );
 			}
 
-			qmp.run( "quit" );
+			qmp.quit();
 			var code = process.waitFor( 60000 );
 			if ( code != 0 ) {
 				failures.append( "QEMU exit code #code# after quit" );
