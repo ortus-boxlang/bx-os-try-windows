@@ -1,0 +1,55 @@
+{
+	"schema": 1,
+	"checked": "2026-12-24",
+	"runtime": {
+		"description": "Try Omarchy for Windows runtime r31: the WINQ-EMU QEMU 11.0.0 fork and virglrenderer, built in MSYS2 UCRT64 with Try Omarchy's patches, SDL display, WHPX",
+		"repository": "https://github.com/omacom/try-omarchy-windows",
+		"release": "runtime-v1-r31",
+		"file": "winq-emu-alpha10-portable.zip",
+		"url": "https://github.com/omacom/try-omarchy-windows/releases/download/runtime-v1-r31/winq-emu-alpha10-portable.zip",
+		"sha256": "c8207fc496b50cfeebd8eaa242d09672fe4e0436f7a5af9f619443eb1d5710cc",
+		"size": 16472608
+	},
+	"source": {
+		"description": "The corresponding source Try Omarchy publishes beside r31: the QEMU tree at the commit below with its submodules (roms/edk2 included), the virglrenderer tree, the build recipe and the patches",
+		"file": "winq-emu-alpha10-source.zip",
+		"url": "https://github.com/omacom/try-omarchy-windows/releases/download/runtime-v1-r31/winq-emu-alpha10-source.zip",
+		"sha256": "4991ab864011b982963634101d586c7e71d8dccfc9cdf7a5c9afc326a82ec8e1",
+		"size": 230270217
+	},
+	"firmware": {
+		"description": "edk2 for x86_64 from pc-bios/ of the QEMU tree the runtime is built from (r31 has no edk2 files). The same three files, byte for byte, are in the source zip under qemu/pc-bios/. edk2 is the version in qemu/roms/edk2-version of that tree (its pc-bios/README still says edk2-stable202302; the images carry no readable version string)",
+		"repository": "https://github.com/cmspam/winq-emu-qemu",
+		"commit": "2ce303cfbbc8b0e4a7a3c66e27a094a980426d73",
+		"edk2": "edk2-stable202408",
+		"files": [
+			{
+				"path": "share/edk2-x86_64-code.fd",
+				"file": "edk2-x86_64-code.fd.bz2",
+				"url": "https://raw.githubusercontent.com/cmspam/winq-emu-qemu/2ce303cfbbc8b0e4a7a3c66e27a094a980426d73/pc-bios/edk2-x86_64-code.fd.bz2",
+				"sha256": "f4d7c29fccb5e1d4d851eaddc41a5c4feec7de96ca7ad9bbf96f4d09838ef973",
+				"size": 1907255,
+				"unpack": "bz2",
+				"unpackedSha256": "33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a",
+				"unpackedSize": 3653632
+			},
+			{
+				"path": "share/edk2-i386-vars.fd",
+				"file": "edk2-i386-vars.fd.bz2",
+				"url": "https://raw.githubusercontent.com/cmspam/winq-emu-qemu/2ce303cfbbc8b0e4a7a3c66e27a094a980426d73/pc-bios/edk2-i386-vars.fd.bz2",
+				"sha256": "83470f393b9a200838b2292a65ca5708a109005d65a6422f3fa23cb21c8179b9",
+				"size": 190,
+				"unpack": "bz2",
+				"unpackedSha256": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
+				"unpackedSize": 540672
+			},
+			{
+				"path": "share/edk2-licenses.txt",
+				"file": "edk2-licenses.txt",
+				"url": "https://raw.githubusercontent.com/cmspam/winq-emu-qemu/2ce303cfbbc8b0e4a7a3c66e27a094a980426d73/pc-bios/edk2-licenses.txt",
+				"sha256": "1ddeaed2e7d2e9ecb960bdfc1b8ee45387aff70d056d985d145949af3951657c",
+				"size": 42903
+			}
+		]
+	}
+}
