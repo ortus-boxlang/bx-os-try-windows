@@ -222,7 +222,7 @@ class {
 	void function summary( required array lines ) {
 		var path = getSystemSetting( "GITHUB_STEP_SUMMARY", "" );
 		if ( path.len() ) {
-			fileAppend( path, lines.toList( chr( 10 ) ) & chr( 10 ) );
+			fileAppend( path, lines.toList( char( 10 ) ) & char( 10 ) );
 		}
 	}
 
@@ -248,7 +248,7 @@ class {
 			displayNote = display;
 			started = start( settings, display, disk );
 			if ( settings.display == "auto" && sdlFailed( started.process ) ) {
-				var lastLines = started.process.tail( 400 ).trim().listToArray( chr( 10 ) );
+				var lastLines = started.process.tail( 400 ).trim().listToArray( char( 10 ) );
 				displayNote = "none (SDL could not open: #lastLines.len() ? lastLines.last() : "no output"#)";
 				systemOutput( "display: SDL could not open, starting again with -display none", true );
 				fileCopy( settings.work & "/qemu-stderr.log", settings.work & "/qemu-stderr-sdl.log" );
@@ -326,14 +326,14 @@ class {
 		for ( var name in [ "serial.log", "qemu-stderr.log" ] ) {
 			var text = bytes.tail( settings.work & "/" & name );
 			if ( text.len() ) {
-				systemOutput( "--- #name# (last 2000 bytes)" & chr( 10 ) & text, true );
+				systemOutput( "--- #name# (last 2000 bytes)" & char( 10 ) & text, true );
 			}
 		}
 		var lines = [ "accelerator: #settings.accel#", "display: #displayNote#" ];
 		lines.append( results, true );
-		systemOutput( lines.toList( chr( 10 ) ), true );
+		systemOutput( lines.toList( char( 10 ) ), true );
 		if ( failures.len() ) {
-			systemOutput( "FAILED:" & chr( 10 ) & "  " & failures.toList( chr( 10 ) & "  " ), true );
+			systemOutput( "FAILED:" & char( 10 ) & "  " & failures.toList( char( 10 ) & "  " ), true );
 			var report = [ "### UEFI smoke test: failed", "" ];
 			report.append( lines.map( ( line ) => "- " & line ), true );
 			report.append( failures.map( ( line ) => "- " & line ), true );
