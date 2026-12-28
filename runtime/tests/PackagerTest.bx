@@ -70,7 +70,7 @@ class {
 		sleep( 1100 );
 		packager.writeZip( staging, folder & "/two.zip" );
 		checks.check( files.sha256( folder & "/one.zip" ) == files.sha256( folder & "/two.zip" ), "the archive is reproducible" );
-		checks.check( fileRead( folder & "/one.zip.sha-256" ) == files.sha256( folder & "/one.zip" ) & "  one.zip" & chr( 10 ), "the .sha-256 file" );
+		checks.check( fileRead( folder & "/one.zip.sha-256" ) == files.sha256( folder & "/one.zip" ) & "  one.zip" & char( 10 ), "the .sha-256 file" );
 		checks.check( packager.archiveTime() == "1980-01-01T00:00:00Z" || getSystemSetting( "SOURCE_DATE_EPOCH", "" ).len(), "the archive time defaults to 1980" );
 	}
 

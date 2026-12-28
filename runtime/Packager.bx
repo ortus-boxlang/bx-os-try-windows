@@ -40,7 +40,7 @@ class {
 			switch ( options.positional( 1 ) ) {
 				case "inputs":
 					for ( var download in downloads( readJson( options.positional( 2 ) ) ) ) {
-						systemOutput( download.file & chr( 9 ) & download.url & chr( 9 ) & download.sha256, true );
+						systemOutput( download.file & char( 9 ) & download.url & char( 9 ) & download.sha256, true );
 					}
 					break;
 				case "assemble":
@@ -365,7 +365,7 @@ class {
 			fileDelete( destination );
 		}
 		fileMove( partial, destination );
-		fileWrite( destination & ".sha-256", files.sha256( destination ) & "  " & getFileFromPath( destination ) & chr( 10 ) );
+		fileWrite( destination & ".sha-256", files.sha256( destination ) & "  " & getFileFromPath( destination ) & char( 10 ) );
 	}
 
 	/**
@@ -419,8 +419,8 @@ class {
 	 * @return The text.
 	 */
 	string function sourceReadme( required struct lock, required struct upstream, required string version ) {
-		var tab = chr( 9 );
-		var newline = chr( 10 );
+		var tab = char( 9 );
+		var newline = char( 10 );
 		return [
 			"Corresponding source for #NAME#-#version#.zip",
 			"",
@@ -486,7 +486,7 @@ class {
 		}
 
 		var manifest = runtimeJson( lock, upstream, version, build, fileList( staging ) );
-		var text = jsonPrettify( jsonSerialize( manifest ) ) & chr( 10 );
+		var text = jsonPrettify( jsonSerialize( manifest ) ) & char( 10 );
 		files.write( staging, "runtime.json", text );
 		var base = files.join( output, "#NAME#-#version#" );
 		fileWrite( base & ".json", text );
