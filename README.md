@@ -130,7 +130,7 @@ The same flow as BxOS. `runtime/VERSION` holds the base version, and `scripts/re
 
 | Push to | Version | Publishes |
 |---|---|---|
-| `development` | `X.Y.Z-snapshot+BUILD` | S3 `beta` and the rolling GitHub release `snapshot`, both replaced by the next snapshot |
+| `development` | `X.Y.Z-snapshot+BUILD` | S3 channel `snapshot` and the rolling GitHub release `snapshot`, both replaced by the next snapshot |
 | `main` | `X.Y.Z` | S3 `stable`, tag `vX.Y.Z` and its GitHub release. Then development moves to the next minor |
 
 Pull requests only build and test. A patch release is a manual edit of `runtime/VERSION` on development before merging to main.
@@ -139,10 +139,10 @@ Each release is the archive, its `.sha-256`, its `.json` (the `runtime.json` ins
 
 ```text
 https://downloads.ortussolutions.com/ortussolutions/bxos/try/runtime/windows-x64/VERSION/   the files (X.Y.Z-snapshot or X.Y.Z)
-https://downloads.ortussolutions.com/ortussolutions/bxos/try/runtime/windows-x64/latest.json  {beta, stable}: version, build, url, sha256, size, source, manifest
+https://downloads.ortussolutions.com/ortussolutions/bxos/try/runtime/windows-x64/latest.json  {snapshot, stable}: version, build, url, sha256, size, source, manifest
 ```
 
-The app follows `beta` on its development branch and pins an exact `stable` version for its releases (its `runtime.lock.json`).
+The app follows `snapshot` on its development branch and pins an exact `stable` version for its releases (its `runtime.lock.json`).
 
 Still to do: sign the executables and DLLs with the Ortus code-signing certificate and check Authenticode, and add the MSYS2 source packages of the shipped libraries to the source archive.
 
